@@ -37,7 +37,7 @@ except ImportError:
 pyautogui.FAILSAFE = False
 pyautogui.PAUSE = 0.05
 
-VERSION = "1.3.0"
+VERSION = "1.3.1"
 APP_DIR = Path(__file__).resolve().parent
 CONFIG = Path.home() / ".mouse_mover.json"
 DEFAULTS = {
@@ -665,7 +665,21 @@ class App(tk.Tk):
     def _update_done(self, ok, updated, out):
         self.btn_update.config(state="normal", text="⟳ Cập nhật")
         if not ok:
-            messagebox.showerror("Cập nhật", f"Không cập nhật được:\n\n{out[-500:]}")
+            low = out.lower()
+            if ("could not read username" in low or "authentication" in low
+                    or "terminal prompts disabled" in low or "403" in low):
+                messagebox.showinfo(
+                    "Cập nhật",
+                    "Repo đang để Private nên app chưa có quyền tự tải bản mới.\n\n"
+                    "Cách cập nhật: mở GitHub Desktop → Fetch origin → Pull origin,\n"
+                    "rồi đóng và mở lại Mouse Mover.\n\n"
+                    "(Muốn nút này tự cập nhật được: cài GitHub CLI rồi chạy\n"
+                    "  gh auth login\n"
+                    "một lần trong Terminal.)")
+            elif "could not resolve host" in low or "unable to access" in low:
+                messagebox.showerror("Cập nhật", "Không kết nối được GitHub. Kiểm tra mạng rồi thử lại.")
+            else:
+                messagebox.showerror("Cập nhật", f"Không cập nhật được:\n\n{out[-500:]}")
         elif not updated:
             messagebox.showinfo("Cập nhật", f"Bạn đang dùng bản mới nhất (v{VERSION}).")
         elif messagebox.askyesno("Cập nhật", "Đã tải bản mới. Khởi động lại app ngay?"):
