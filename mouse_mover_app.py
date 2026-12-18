@@ -37,14 +37,14 @@ except ImportError:
 pyautogui.FAILSAFE = False
 pyautogui.PAUSE = 0.05
 
-VERSION = "1.3.1"
+VERSION = "1.4.0"
 APP_DIR = Path(__file__).resolve().parent
 CONFIG = Path.home() / ".mouse_mover.json"
 DEFAULTS = {
     "interval": 60, "jitter": 15, "offset": 150, "duration": 0,
     "move_mouse": True, "mouse_mode": "Trong cửa sổ app đang bật",
     "switch_app": False, "app_every": 3, "app_order": "Ngẫu nhiên",
-    "app_mode": "Chỉ các app đã chọn",
+    "open_on_start": True, "no_desktop": True,
     "skip_keywords": "",
     "switch_window": False, "window_every": 4,
     "switch_tab": False, "tab_every": 2,
@@ -54,8 +54,18 @@ DEFAULTS = {
     "cc_enabled": False, "cc_app": "CapCut",
     "cc_play_min": 8, "cc_play_max": 25, "cc_repeats": 3, "cc_load_wait": 6,
     "cc_home": None, "cc_projects": [],
-    "allowed_apps": [],
+    "cc_back_chance": 40, "cc_back_secs": 4,
+    "cc_close_key": "", "cc_order": "Tuần tự",
+    "blocked_apps": [],      # app được tick = KHÔNG bao giờ chuyển qua
 }
+
+# App không bao giờ được chuyển qua (Finder = màn hình desktop)
+NEVER_APPS = {"Finder", "Python", "python3", "Python3"}
+
+# Phím tắt trong CapCut (chỉnh ở đây nếu phiên bản CapCut của bạn khác)
+CC_KEY_PREV_CLIP = "up"      # nhảy về điểm cắt / đoạn trước
+CC_KEY_STEP_BACK = "left"    # lùi 1 khung hình
+CC_KEY_HOME = "home"         # về đầu timeline
 
 
 # ---------------- macOS helpers ----------------
@@ -104,9 +114,55 @@ end tell""")
     return x, y, w, h
 
 
+def windowed_apps():
+    """App đang chạy và có ít nhất 1 cửa sổ (kể cả đang thu nhỏ)."""
+    out = osa("""
+tell application "System Events"
+    set res to {}
+    repeat with p in (application processes whose background only is false)
+        try
+            if (count of windows of p) > 0 then set end of res to name of p
+        end try
+    end repeat
+    set AppleScript's text item delimiters to ","
+    return res as text
+end tell""")
+    return sorted({n.strip() for n in out.split(",") if n.strip()}, key=str.lower)
+
+
+def own_app_name():
+    try:
+        return osa('tell application "System Events" to get name of first application '
+                   f'process whose unix id is {os.getpid()}')
+    except Exception:
+        return None
+
+
+def front_window_count():
+    """Số cửa sổ đang hiển thị (không thu nhỏ) của app phía trước."""
+    try:
+        return int(osa("""
+tell application "System Events"
+    set p to first application process whose frontmost is true
+    return count of (windows of p whose value of attribute "AXMinimized" is false)
+end tell"""))
+    except Exception:
+        return 1   # không đọc được thì coi như ổn, tránh làm phiền
+
+
 def activate_app(name):
+    """Đưa app lên trước; nếu mọi cửa sổ đang thu nhỏ thì mở lại 1 cửa sổ."""
     safe = name.replace('"', '\\"')
-    osa(f'tell application "System Events" to set frontmost of process "{safe}" to true')
+    osa(f"""
+tell application "System Events"
+    set p to process "{safe}"
+    set frontmost of p to true
+    try
+        if (count of (windows of p whose value of attribute "AXMinimized" is false)) = 0 then
+            set value of attribute "AXMinimized" of window 1 of p to false
+        end if
+    end try
+end tell""")
 
 
 # ---------------- Worker ----------------
@@ -116,6 +172,9 @@ class Worker(threading.Thread):
         self.cfg, self.log = cfg, log
         self.stop_event = threading.Event()
         self.rr_index = 0
+        self.cc_index = -1
+        self.last_good = None
+        self.own = own_app_name()
 
     def stop(self):
         self.stop_event.set()
@@ -128,8 +187,8 @@ class Worker(threading.Thread):
             try:
                 wx, wy, ww, wh = front_window_bounds()
                 # Chừa lề, bỏ thanh tiêu đề (~40px) để tránh nút đóng/thu nhỏ
-                left, right = max(wx + 20, 5), min(wx + ww - 20, sw - 5)
-                top, bottom = max(wy + 40, 5), min(wy + wh - 20, sh - 5)
+                left, right = max(wx + 20, 40), min(wx + ww - 20, sw - 40)
+                top, bottom = max(wy + 40, 40), min(wy + wh - 20, sh - 40)
                 if right > left and bottom > top:
                     nx, ny = random.randint(left, right), random.randint(top, bottom)
                     where = " (trong cửa sổ)"
@@ -139,16 +198,57 @@ class Worker(threading.Thread):
                 msg = str(e).split(":")[-1].strip()[:60]
                 self.log(f"Không lấy được cửa sổ ({msg}) → di chuyển trong vùng giữa màn hình")
                 nx = random.randint(100, max(101, sw - 100))
-                ny = random.randint(100, max(101, sh - 100))
+                ny = random.randint(100, max(101, sh - 100))   # xa góc màn hình (hot corner)
         else:
             nx = ny = None
         if nx is None:
             off = self.cfg["offset"]
-            nx = min(max(x + random.randint(-off, off), 20), sw - 20)
-            ny = min(max(y + random.randint(-off, off), 20), sh - 20)
-        pyautogui.moveTo(nx, ny, duration=random.uniform(0.3, 1.2),
-                         tween=pyautogui.easeInOutQuad)
+            nx = min(max(x + random.randint(-off, off), 40), sw - 40)
+            ny = min(max(y + random.randint(-off, off), 40), sh - 40)
+        self.human_move(nx, ny)
         self.log(f"Chuột ({x},{y}) → ({nx},{ny}){where}")
+        # Dừng nghỉ như đang đọc
+        if random.random() < 0.4 and self.cfg["interval"] > 8:
+            pause = random.uniform(2, 6)
+            self.log(f"Dừng đọc {pause:.0f}s")
+            self.stop_event.wait(pause)
+
+    def human_move(self, nx, ny):
+        """Đi theo đường cong Bezier; đôi khi vượt quá điểm đến rồi quay lại."""
+        sw, sh = pyautogui.size()
+        clamp = lambda v, hi: min(max(v, 40), hi - 40)
+        x0, y0 = pyautogui.position()
+        tx, ty = nx, ny
+        overshoot = random.random() < 0.35 and abs(nx - x0) + abs(ny - y0) > 150
+        if overshoot:
+            d = max(1.0, ((nx - x0) ** 2 + (ny - y0) ** 2) ** 0.5)
+            k = random.uniform(20, 60)
+            tx = clamp(int(nx + (nx - x0) / d * k), sw)
+            ty = clamp(int(ny + (ny - y0) / d * k), sh)
+        self._bezier(x0, y0, tx, ty, random.uniform(0.5, 1.3))
+        if overshoot:
+            time.sleep(random.uniform(0.1, 0.3))
+            self._bezier(tx, ty, nx, ny, random.uniform(0.15, 0.35), bend=0.05)
+
+    def _bezier(self, x0, y0, x1, y1, duration, bend=0.25):
+        dist = max(1.0, ((x1 - x0) ** 2 + (y1 - y0) ** 2) ** 0.5)
+        # điểm điều khiển lệch khỏi đường thẳng -> đường cong
+        px, py = -(y1 - y0) / dist, (x1 - x0) / dist
+        off = random.uniform(-bend, bend) * dist
+        cx = (x0 + x1) / 2 + px * off
+        cy = (y0 + y1) / 2 + py * off
+        steps = max(8, int(duration * 60))
+        sw, sh = pyautogui.size()
+        for i in range(1, steps + 1):
+            if self.stop_event.is_set():
+                return
+            t = i / steps
+            t = t * t * (3 - 2 * t)             # chậm đầu, chậm cuối
+            u = 1 - t
+            x = u * u * x0 + 2 * u * t * cx + t * t * x1
+            y = u * u * y0 + 2 * u * t * cy + t * t * y1
+            pyautogui.moveTo(min(max(x, 2), sw - 2), min(max(y, 2), sh - 2), _pause=False)
+            time.sleep(duration / steps)
 
     # ---- bỏ qua trang/cửa sổ theo từ khoá ----
     def keywords(self):
@@ -171,26 +271,53 @@ class Worker(threading.Thread):
             pyautogui.hotkey(*keys)
         self.log(f"Mọi {label} đều chứa từ khoá bị chặn")
 
+    # ---- chống về màn hình desktop ----
+    def bad_app(self, name):
+        return (not name) or name in NEVER_APPS or name in self.cfg["blocked_apps"]
+
+    def candidates(self):
+        """App được phép chuyển qua: đang mở, có cửa sổ, không bị tick cấm, không phải Finder/desktop."""
+        try:
+            apps = windowed_apps()
+        except Exception as e:
+            self.log(f"Không lấy được danh sách app: {e}")
+            return []
+        return [a for a in apps if not self.bad_app(a) and a != self.own]
+
+    def guard(self):
+        """Nếu đang ở desktop/Finder/app bị cấm/app không còn cửa sổ → quay lại app hợp lệ."""
+        if not self.cfg["no_desktop"]:
+            return
+        try:
+            f = frontmost_app()
+        except Exception:
+            return
+        if f == self.own:
+            return                      # đang ở cửa sổ của chính app này, không phải desktop
+        if not self.bad_app(f) and front_window_count() > 0:
+            self.last_good = f
+            return
+        target = self.last_good if not self.bad_app(self.last_good) else None
+        if target not in self.candidates():
+            cands = self.candidates()
+            target = random.choice(cands) if cands else None
+        if not target:
+            self.log("Cảnh báo: đang ở desktop nhưng không còn app nào hợp lệ để quay lại")
+            return
+        try:
+            activate_app(target)
+            self.log(f"Chống về desktop: quay lại {target}")
+        except Exception as e:
+            self.log(f"Không quay lại được {target}: {e}")
+
     def switch_app(self):
-        selected = self.cfg["allowed_apps"]
         try:
             current = frontmost_app()
         except Exception:
             current = None
-        if self.cfg["app_mode"] == "Mọi app, trừ app đã chọn":
-            try:
-                apps = [a for a in running_apps() if a not in selected and a != "Python"]
-            except Exception as e:
-                self.log(f"Không lấy được danh sách app: {e}")
-                return
-        else:
-            try:
-                running = set(running_apps())
-                apps = [a for a in selected if a in running]   # chỉ app đang mở sẵn
-            except Exception:
-                apps = list(selected)
+        apps = self.candidates()
         if not apps:
-            self.log("Không có ứng dụng nào để chuyển")
+            self.log("Không có ứng dụng nào để chuyển (mọi app đều bị tick cấm hoặc không có cửa sổ)")
             return
         if self.cfg["app_order"] == "Lần lượt":
             target = apps[self.rr_index % len(apps)]
@@ -203,11 +330,13 @@ class Worker(threading.Thread):
             target = random.choice(choices)
         try:
             activate_app(target)
+            self.last_good = target
             self.log(f"Chuyển sang ứng dụng: {target}")
             if self.is_capcut(target):
                 self.capcut_session()
                 return
             self.avoid_blocked(("command", "`"), "cửa sổ")
+            self.guard()
         except Exception as e:
             self.log(f"Không chuyển được sang {target} (app đã tắt?): {e}")
 
@@ -236,28 +365,73 @@ class Worker(threading.Thread):
         pyautogui.click()
         self.log(f"CapCut: click {label} ({pt[0]},{pt[1]})")
 
+    def cc_next_project(self):
+        """Đóng project hiện tại rồi mở project khác. Trả về False nếu phải dừng."""
+        c = self.cfg
+        projects = c["cc_projects"]
+        keys = [k.strip().lower() for k in c["cc_close_key"].split("+") if k.strip()]
+        if keys:
+            pyautogui.hotkey(*keys)
+            self.log(f"CapCut: đóng project ({c['cc_close_key']})")
+            if self.cc_wait(2):
+                return False
+        if c["cc_home"]:
+            self.cc_click(c["cc_home"], "về màn hình project")
+            if self.cc_wait(3):
+                return False
+        n = len(projects)
+        if c["cc_order"] == "Ngẫu nhiên" and n > 1:
+            idx = random.choice([i for i in range(n) if i != self.cc_index])
+        else:
+            idx = (self.cc_index + 1) % n
+        self.cc_index = idx
+        if not self.capcut_front():
+            self.log("CapCut không còn ở phía trước → bỏ qua")
+            return False
+        self.cc_click(projects[idx], f"mở project #{idx + 1}/{n}")
+        return not self.cc_wait(c["cc_load_wait"])
+
+    def cc_rewind(self):
+        """Quay lại đoạn trước thay vì chỉ chạy tới. Trả về True nếu bị dừng."""
+        mode = random.choice(["prev", "scrub", "scrub", "home"])
+        if mode == "prev":
+            n = random.randint(1, 3)
+            for _ in range(n):
+                if not self.capcut_front():
+                    return False
+                pyautogui.press(CC_KEY_PREV_CLIP)
+                if self.cc_wait(0.4):
+                    return True
+            self.log(f"CapCut: về đoạn trước (↑ ×{n})")
+        elif mode == "home":
+            pyautogui.press(CC_KEY_HOME)
+            self.log("CapCut: về đầu timeline")
+        else:
+            secs = random.uniform(self.cfg["cc_back_secs"] * 0.5, self.cfg["cc_back_secs"] * 1.5)
+            end, presses = time.time() + secs, 0
+            while time.time() < end:
+                if self.stop_event.is_set():
+                    return True
+                if not self.capcut_front():
+                    return False
+                pyautogui.press(CC_KEY_STEP_BACK, _pause=False)
+                presses += 1
+                time.sleep(0.02)
+            self.log(f"CapCut: chạy ngược (← {presses} khung hình, {secs:.0f}s)")
+        return self.cc_wait(random.uniform(0.5, 1.5))
+
     def capcut_session(self):
         c = self.cfg
         time.sleep(1.0)
-        projects = c["cc_projects"]
-        # 1) Mở project tiếp theo (nếu đã ghi vị trí)
-        if projects:
-            if c["cc_home"]:
-                self.cc_click(c["cc_home"], "về màn hình project")
-                if self.cc_wait(3):
-                    return
-            idx = getattr(self, "cc_index", -1) + 1
-            self.cc_index = idx % len(projects)
-            if not self.capcut_front():
-                self.log("CapCut không còn ở phía trước → bỏ qua")
-                return
-            self.cc_click(projects[self.cc_index], f"project #{self.cc_index + 1}")
-            if self.cc_wait(c["cc_load_wait"]):
-                return
-        # 2) Space phát một lúc rồi dừng, lặp lại
+        # 1) Đóng project hiện tại, mở project khác (nếu đã ghi vị trí)
+        if c["cc_projects"] and not self.cc_next_project():
+            return
+        # 2) Lùi lại đoạn trước (ngẫu nhiên) + Space phát một lúc rồi dừng, lặp lại
         for r in range(max(1, c["cc_repeats"])):
             if not self.capcut_front():
-                self.log("CapCut không còn ở phía trước → ngừng bấm Space")
+                self.log("CapCut không còn ở phía trước → ngừng bấm phím")
+                return
+            if random.random() * 100 < c["cc_back_chance"] and self.cc_rewind():
                 return
             dur = random.uniform(c["cc_play_min"], max(c["cc_play_min"], c["cc_play_max"]))
             pyautogui.press("space")
@@ -270,28 +444,53 @@ class Worker(threading.Thread):
                 return
 
     def switch_window(self):
-        pyautogui.hotkey("command", "`")
-        self.log("Chuyển cửa sổ (Cmd+`)")
-        self.avoid_blocked(("command", "`"), "cửa sổ")
+        if front_window_count() < 2:
+            self.log("App chỉ có 1 cửa sổ → giữ nguyên (không về desktop)")
+            return
+        keys = ("command", "shift", "`") if random.random() < 0.3 else ("command", "`")
+        pyautogui.hotkey(*keys)
+        self.log("Chuyển cửa sổ (" + "+".join(keys).replace("command", "Cmd") + ")")
+        self.avoid_blocked(keys, "cửa sổ")
+        self.guard()
 
     def switch_tab(self):
-        pyautogui.hotkey("ctrl", "tab")
-        self.log("Chuyển tab (Ctrl+Tab)")
-        self.avoid_blocked(("ctrl", "tab"), "tab")
+        before = front_window_title()
+        keys = ("ctrl", "shift", "tab") if random.random() < 0.3 else ("ctrl", "tab")
+        pyautogui.hotkey(*keys)
+        self.log("Chuyển tab (" + "+".join(keys).title() + ")")
+        time.sleep(0.35)
+        if before and front_window_title() == before:
+            self.log("Tab không đổi (có thể app chỉ có 1 tab) → giữ nguyên")
+        self.avoid_blocked(keys, "tab")
+        self.guard()
 
     def do_scroll(self, steps=None):
-        """Cuộn lên/xuống vài lần nhỏ tại vị trí chuột, giống người đang đọc."""
+        """Cuộn theo từng đợt: vài đợt xuống (nghỉ đọc giữa các đợt), thỉnh thoảng cuộn ngược lên một chút."""
         mx = max(1, self.cfg["scroll_max"])
-        # Nghiêng về cuộn xuống (đọc tiếp), thỉnh thoảng cuộn ngược lên
-        direction = -1 if random.random() < 0.7 else 1
-        steps = steps or random.randint(1, 3)
-        total = 0
-        for _ in range(steps):
-            amount = random.randint(1, mx) * direction
-            pyautogui.scroll(amount)
-            total += amount
-            time.sleep(random.uniform(0.2, 0.8))
-        self.log(f"Cuộn {'xuống' if direction < 0 else 'lên'} {abs(total)} nấc")
+        bursts = steps or random.randint(2, 4)
+        down = 0
+        for _ in range(bursts):
+            if self.stop_event.is_set():
+                return
+            for _ in range(random.randint(2, 4)):          # 1 đợt = vài nấc nhỏ liên tiếp
+                amount = random.randint(1, mx)
+                pyautogui.scroll(-amount)
+                down += amount
+                time.sleep(random.uniform(0.05, 0.15))
+            if self.stop_event.wait(random.uniform(0.8, 2.5)):   # dừng đọc
+                return
+        self.log(f"Cuộn xuống {down} nấc ({bursts} đợt)")
+        if random.random() < 0.35:
+            up = 0
+            for _ in range(random.randint(1, 2)):
+                for _ in range(random.randint(1, 3)):
+                    amount = random.randint(1, mx)
+                    pyautogui.scroll(amount)
+                    up += amount
+                    time.sleep(random.uniform(0.05, 0.15))
+                if self.stop_event.wait(random.uniform(0.6, 1.5)):
+                    return
+            self.log(f"Cuộn ngược lên {up} nấc")
 
     def random_step(self):
         """Chế độ ngẫu nhiên: mỗi lượt chọn ngẫu nhiên 1-2 hành động trong số đã tick."""
@@ -318,21 +517,24 @@ class Worker(threading.Thread):
             self.move_mouse()   # đưa chuột vào cửa sổ trước khi cuộn
         if "scroll" in picked:
             time.sleep(random.uniform(0.2, 0.6))
-            self.do_scroll(steps=random.randint(1, 6))
+            self.do_scroll(steps=random.randint(1, 4))
 
     def run(self):
         c = self.cfg
         end_at = datetime.now() + timedelta(minutes=c["duration"]) if c["duration"] > 0 else None
-        self.log("Bắt đầu sau 3 giây" + (f", tự dừng lúc {end_at:%H:%M}" if end_at else ""))
-        if self.stop_event.wait(3):
+        self.log("Bắt đầu" + (f", tự dừng lúc {end_at:%H:%M}" if end_at else ""))
+        if self.stop_event.wait(0.5):
             return
         count = 0
         try:
+            if c["open_on_start"]:
+                self.switch_app()      # mở ngay 1 app được phép, không chờ chu kỳ đầu
             while not self.stop_event.is_set():
                 if end_at and datetime.now() >= end_at:
                     self.log("Hết thời gian đã đặt.")
                     break
                 count += 1
+                self.guard()
                 if c["run_mode"] == "Ngẫu nhiên":
                     self.random_step()
                     wait = max(1.0, c["interval"] + random.uniform(-c["jitter"], c["jitter"]))
@@ -498,16 +700,16 @@ class App(tk.Tk):
             ttk.Spinbox(h, textvariable=n, from_=1, to=100, width=4).grid(row=r, column=1, sticky="w")
             ttk.Label(h, text="lần").grid(row=r, column=2, sticky="w", padx=4)
 
+        self.v_open_start = tk.BooleanVar(value=self.cfg["open_on_start"])
+        self.v_no_desktop = tk.BooleanVar(value=self.cfg["no_desktop"])
+        ttk.Checkbutton(h, text="Bấm Bắt đầu là mở ngay 1 app được phép (không chờ chu kỳ)",
+                        variable=self.v_open_start).grid(row=8, column=0, columnspan=3, sticky="w")
+        ttk.Checkbutton(h, text="Không bao giờ để rơi về màn hình desktop (tự quay lại app)",
+                        variable=self.v_no_desktop).grid(row=9, column=0, columnspan=3, sticky="w")
+
         # Ứng dụng
-        a = ttk.LabelFrame(root, text="Danh sách ứng dụng (tick để chọn)", padding=8)
+        a = ttk.LabelFrame(root, text="Danh sách ứng dụng: TICK = KHÔNG chuyển qua app đó", padding=8)
         a.pack(fill="both", expand=True, **pad)
-        mode = ttk.Frame(a)
-        mode.pack(fill="x", pady=(0, 6))
-        ttk.Label(mode, text="Chế độ:").pack(side="left")
-        self.v_app_mode = tk.StringVar(value=self.cfg["app_mode"])
-        ttk.Combobox(mode, textvariable=self.v_app_mode, state="readonly", width=26,
-                     values=["Chỉ các app đã chọn", "Mọi app, trừ app đã chọn"]
-                     ).pack(side="left", padx=6)
         top = ttk.Frame(a)
         top.pack(fill="x")
         ttk.Button(top, text="↻ Làm mới danh sách", command=self.refresh_apps).pack(side="left")
@@ -519,7 +721,6 @@ class App(tk.Tk):
         ttk.Button(top, text="Bỏ chọn hết", command=lambda: self.set_all(False)).pack(side="left")
         self.mode_hint = ttk.Label(a, foreground="gray")
         self.mode_hint.pack(anchor="w", pady=(4, 0))
-        self.v_app_mode.trace_add("write", lambda *_: self.on_apps_changed())
 
         lf = ttk.Frame(a)
         lf.pack(fill="both", expand=True, pady=(6, 0))
@@ -563,6 +764,23 @@ class App(tk.Tk):
         ttk.Label(r1, text="giây, lặp").pack(side="left")
         ttk.Spinbox(r1, textvariable=self.v_cc_rep, from_=1, to=100, width=4).pack(side="left", padx=3)
         ttk.Label(r1, text="lần rồi đổi project").pack(side="left")
+        self.v_cc_back = tk.DoubleVar(value=self.cfg["cc_back_chance"])
+        self.v_cc_backs = tk.DoubleVar(value=self.cfg["cc_back_secs"])
+        self.v_cc_close = tk.StringVar(value=self.cfg["cc_close_key"])
+        self.v_cc_order = tk.StringVar(value=self.cfg["cc_order"])
+        rb = ttk.Frame(cc); rb.pack(fill="x", pady=2)
+        ttk.Label(rb, text="Quay lại đoạn trước / chạy ngược: xác suất").pack(side="left")
+        ttk.Spinbox(rb, textvariable=self.v_cc_back, from_=0, to=100, width=4).pack(side="left", padx=3)
+        ttk.Label(rb, text="% mỗi lượt, lùi ~").pack(side="left")
+        ttk.Spinbox(rb, textvariable=self.v_cc_backs, from_=1, to=60, width=4).pack(side="left", padx=3)
+        ttk.Label(rb, text="giây").pack(side="left")
+        rc = ttk.Frame(cc); rc.pack(fill="x", pady=2)
+        ttk.Label(rc, text="Phím đóng project (vd cmd+w, để trống nếu chỉ dùng nút về):").pack(side="left")
+        ttk.Entry(rc, textvariable=self.v_cc_close, width=10).pack(side="left", padx=4)
+        rd = ttk.Frame(cc); rd.pack(fill="x", pady=2)
+        ttk.Label(rd, text="Chọn project tiếp theo:").pack(side="left")
+        ttk.Combobox(rd, textvariable=self.v_cc_order, state="readonly", width=11,
+                     values=["Tuần tự", "Ngẫu nhiên"]).pack(side="left", padx=4)
         r2 = ttk.Frame(cc); r2.pack(fill="x", pady=2)
         ttk.Label(r2, text="Chờ project mở (giây):").pack(side="left")
         ttk.Spinbox(r2, textvariable=self.v_cc_load, from_=1, to=120, width=5).pack(side="left", padx=3)
@@ -710,7 +928,7 @@ class App(tk.Tk):
         return "break"
 
     def refresh_apps(self):
-        selected = set(self.selected_apps()) if self.app_vars else set(self.cfg["allowed_apps"])
+        selected = set(self.selected_apps()) if self.app_vars else set(self.cfg["blocked_apps"])
         try:
             apps = running_apps()
         except Exception as e:
@@ -718,7 +936,7 @@ class App(tk.Tk):
                                         f"Hãy cấp quyền Automation/Accessibility.\n\n{e}")
             apps = []
         # giữ lại các app đã tick kể cả khi tạm thời không chạy
-        apps = sorted((set(apps) | selected) - {"Python"}, key=str.lower)
+        apps = sorted((set(apps) | selected) - NEVER_APPS, key=str.lower)
         for w in self.app_frame.winfo_children():
             w.destroy()
         self.app_vars = {}
@@ -740,14 +958,10 @@ class App(tk.Tk):
     def on_apps_changed(self):
         """Cập nhật gợi ý, và áp dụng ngay cho lần chạy hiện tại (không cần Dừng/Bắt đầu lại)."""
         sel = self.selected_apps()
-        if self.v_app_mode.get() == "Chỉ các app đã chọn":
-            hint = f"Chỉ chuyển qua {len(sel)} app đã tick" if sel else "Chưa tick app nào"
-        else:
-            hint = f"Chuyển qua mọi app, TRỪ {len(sel)} app đã tick"
-        self.mode_hint.config(text=hint)
+        self.mode_hint.config(text=f"Sẽ KHÔNG chuyển qua {len(sel)} app đã tick" if sel
+                              else "Chưa tick app nào → chuyển qua mọi app đang mở")
         if self.worker and self.worker.is_alive():
-            self.worker.cfg["allowed_apps"] = sel
-            self.worker.cfg["app_mode"] = self.v_app_mode.get()
+            self.worker.cfg["blocked_apps"] = sel
 
     def log(self, msg):
         line = f"[{datetime.now():%H:%M:%S}] {msg}\n"
@@ -773,7 +987,8 @@ class App(tk.Tk):
                 "switch_app": self.v_sw_app.get(),
                 "app_every": max(1, int(self.v_app_every.get())),
                 "app_order": self.v_order.get(),
-                "app_mode": self.v_app_mode.get(),
+                "open_on_start": self.v_open_start.get(),
+                "no_desktop": self.v_no_desktop.get(),
                 "skip_keywords": self.v_keywords.get(),
                 "switch_window": self.v_sw_win.get(),
                 "window_every": max(1, int(self.v_win_every.get())),
@@ -791,17 +1006,17 @@ class App(tk.Tk):
                 "cc_projects": self.cc_projects,
                 "scroll_every": max(1, int(self.v_scroll_every.get())),
                 "scroll_max": max(1, int(self.v_scroll_max.get())),
-                "allowed_apps": self.selected_apps(),
+                "blocked_apps": self.selected_apps(),
+                "cc_back_chance": min(100.0, max(0.0, float(self.v_cc_back.get()))),
+                "cc_back_secs": max(1.0, float(self.v_cc_backs.get())),
+                "cc_close_key": self.v_cc_close.get().strip(),
+                "cc_order": self.v_cc_order.get(),
             }
         except (tk.TclError, ValueError):
             messagebox.showerror("Lỗi", "Giá trị nhập không hợp lệ.")
             return None
         if cfg["interval"] <= 0:
             messagebox.showerror("Lỗi", "Khoảng thời gian phải > 0.")
-            return None
-        if (cfg["switch_app"] and not cfg["allowed_apps"]
-                and cfg["app_mode"] == "Chỉ các app đã chọn"):
-            messagebox.showwarning("Chưa chọn app", "Hãy chọn ít nhất 1 ứng dụng trong danh sách.")
             return None
         return cfg
 
