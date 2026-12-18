@@ -37,7 +37,7 @@ except ImportError:
 pyautogui.FAILSAFE = False
 pyautogui.PAUSE = 0.05
 
-VERSION = "1.4.0"
+VERSION = "1.4.1"
 APP_DIR = Path(__file__).resolve().parent
 CONFIG = Path.home() / ".mouse_mover.json"
 DEFAULTS = {
@@ -888,12 +888,9 @@ class App(tk.Tk):
                     or "terminal prompts disabled" in low or "403" in low):
                 messagebox.showinfo(
                     "Cập nhật",
-                    "Repo đang để Private nên app chưa có quyền tự tải bản mới.\n\n"
+                    "GitHub từ chối truy cập khi tải bản mới.\n\n"
                     "Cách cập nhật: mở GitHub Desktop → Fetch origin → Pull origin,\n"
-                    "rồi đóng và mở lại Mouse Mover.\n\n"
-                    "(Muốn nút này tự cập nhật được: cài GitHub CLI rồi chạy\n"
-                    "  gh auth login\n"
-                    "một lần trong Terminal.)")
+                    "rồi đóng và mở lại Mouse Mover.")
             elif "could not resolve host" in low or "unable to access" in low:
                 messagebox.showerror("Cập nhật", "Không kết nối được GitHub. Kiểm tra mạng rồi thử lại.")
             else:

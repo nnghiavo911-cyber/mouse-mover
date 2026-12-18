@@ -31,7 +31,7 @@ if GIT_TERMINAL_PROMPT=0 git pull --ff-only -q 2>/dev/null; then
     "$PY" -m pip install -q -r requirements.txt >/dev/null 2>&1
     echo "Đã là bản mới nhất."
 else
-    echo "Không tự cập nhật được (mất mạng, hoặc repo Private chưa đăng nhập git). Chạy bản hiện có."
+    echo "Không tự cập nhật được (mất mạng, hoặc có thay đổi cục bộ chưa commit). Chạy bản hiện có."
 fi
 "$PY" "$DIR/mouse_mover_app.py"
 EOF

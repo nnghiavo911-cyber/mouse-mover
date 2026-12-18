@@ -22,7 +22,7 @@ git clone https://github.com/TEN_GITHUB/mouse-mover.git
 cd mouse-mover
 bash install.sh
 ```
-Repo private: khi được hỏi, nhập tên GitHub và dán **token** làm mật khẩu (macOS lưu lại trong Keychain, lần sau không hỏi nữa).
+Repo đã Public nên không cần đăng nhập GitHub để clone hay cập nhật.
 
 Sau đó mở app bằng **Desktop → Mouse Mover.command**.
 Cấp quyền: System Settings → Privacy & Security → Accessibility → bật cho Terminal.
