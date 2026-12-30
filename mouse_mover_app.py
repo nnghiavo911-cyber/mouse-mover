@@ -37,7 +37,7 @@ except ImportError:
 pyautogui.FAILSAFE = False
 pyautogui.PAUSE = 0.05
 
-VERSION = "1.5.0"
+VERSION = "1.6.0"
 APP_DIR = Path(__file__).resolve().parent
 CONFIG = Path.home() / ".mouse_mover.json"
 DEFAULTS = {
@@ -56,6 +56,7 @@ DEFAULTS = {
     "cc_home": None, "cc_projects": [],
     "cc_back_chance": 40, "cc_back_secs": 4,
     "cc_close_key": "", "cc_order": "Tuần tự", "cc_after": "Luân phiên",
+    "cc_pick": "auto",       # auto = tự tìm project có sẵn; manual = vị trí đã ghi
     "blocked_apps": [],      # app được tick = KHÔNG bao giờ chuyển qua
 }
 
@@ -86,8 +87,8 @@ def parse_keys(text):
 
 
 # ---------------- macOS helpers ----------------
-def osa(script):
-    r = subprocess.run(["osascript", "-e", script], capture_output=True, text=True)
+def osa(script, timeout=None):
+    r = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=timeout)
     if r.returncode != 0:
         raise RuntimeError(r.stderr.strip())
     return r.stdout.strip()
@@ -167,6 +168,59 @@ end tell"""))
         return 1   # không đọc được thì coi như ổn, tránh làm phiền
 
 
+def capcut_tiles():
+    """Đọc các ô project đang hiện ở màn hình chính CapCut (app phía trước).
+    Trả về (khung cửa sổ, [{title, x, y, w, h}]); danh sách rỗng nếu không ở màn hình chính."""
+    out = osa("""
+tell application "System Events"
+    set p to first application process whose frontmost is true
+    set w to window 1 of p
+    try
+        set mains to (windows of p whose value of attribute "AXMain" is true)
+        if (count of mains) > 0 then set w to item 1 of mains
+    end try
+    set {x, y} to position of w
+    set {a, b} to size of w
+    set res to "WIN" & tab & x & tab & y & tab & a & tab & b
+    set els to entire contents of w
+    repeat with e in els
+        try
+            set d to description of e
+            if d starts with "HomePageDraft" then
+                set {x, y} to position of e
+                set {a, b} to size of e
+                set res to res & linefeed & d & tab & x & tab & y & tab & a & tab & b
+            end if
+        end try
+    end repeat
+    return res
+end tell""", timeout=20)
+    return parse_tiles(out)
+
+
+def parse_tiles(out):
+    win, tiles, titles = None, [], []
+    for line in out.splitlines():
+        parts = line.rsplit("\t", 4)
+        if len(parts) != 5:
+            continue
+        try:
+            x, y, w, h = [int(float(v)) for v in parts[1:]]
+        except ValueError:
+            continue
+        if parts[0] == "WIN":
+            win = (x, y, w, h)
+        elif parts[0] == "HomePageDraft":
+            tiles.append({"title": "", "x": x, "y": y, "w": w, "h": h})
+        elif parts[0].startswith("HomePageDraftTitle:"):
+            titles.append((parts[0].split(":", 1)[1], x, y))
+    for t in tiles:
+        for name, x, y in titles:
+            if t["x"] <= x < t["x"] + t["w"] and t["y"] <= y < t["y"] + t["h"]:
+                t["title"] = name
+    return win, tiles
+
+
 def activate_app(name):
     """Đưa app lên trước; nếu mọi cửa sổ đang thu nhỏ thì mở lại 1 cửa sổ."""
     safe = name.replace('"', '\\"')
@@ -191,6 +245,7 @@ class Worker(threading.Thread):
         self.rr_index = 0
         self.cc_index = -1
         self.cc_last = "app"        # việc vừa làm sau lượt CapCut trước: "project" / "app"
+        self.cc_opened = []         # tên project đã mở gần đây (để không mở lặp lại)
         self.cc_away = False        # đang tạm rời CapCut sang app khác
         self.last_good = None
         self.own = own_app_name()
@@ -383,7 +438,7 @@ class Worker(threading.Thread):
         if self.stop_event.is_set() or not self.capcut_front():
             return
         others = [a for a in self.candidates() if not self.is_capcut(a)]
-        has_projects = bool(self.cfg["cc_projects"])
+        has_projects = self.cc_has_projects()
         mode = self.cfg["cc_after"]
         if mode == "Project":
             action = "project"
@@ -449,18 +504,28 @@ class Worker(threading.Thread):
         pyautogui.click()
         self.log(f"CapCut: click {label} ({pt[0]},{pt[1]})")
 
-    def cc_next_project(self):
-        """Đóng project hiện tại rồi mở project khác. Trả về False nếu phải dừng."""
+    def cc_has_projects(self):
+        return self.cfg["cc_pick"] == "auto" or bool(self.cfg["cc_projects"])
+
+    def cc_tiles(self):
+        try:
+            if self.capcut_front():
+                return capcut_tiles()
+        except Exception:
+            pass                    # không đọc được = coi như không ở màn hình chính
+        return None, []
+
+    def cc_close_project(self):
+        """Thoát project về màn hình chính. Trả về False nếu phải dừng."""
         c = self.cfg
-        projects = c["cc_projects"]
         close_key = c["cc_close_key"].strip()
         if not close_key and not c["cc_home"]:
             close_key = CC_KEY_CLOSE    # không có cách thoát nào được đặt -> dùng phím mặc định
+        if not self.capcut_front():
+            self.log("CapCut không còn ở phía trước → bỏ qua")
+            return False
         keys = parse_keys(close_key)
         if keys:
-            if not self.capcut_front():
-                self.log("CapCut không còn ở phía trước → bỏ qua")
-                return False
             pyautogui.hotkey(*keys)
             self.log(f"CapCut: đóng project ({close_key})")
             if self.cc_wait(2):
@@ -475,6 +540,95 @@ class Worker(threading.Thread):
             self.cc_click(c["cc_home"], "về màn hình project")
             if self.cc_wait(3):
                 return False
+        return True
+
+    def cc_next_project(self):
+        """Đóng project hiện tại rồi mở project khác. Trả về False nếu phải dừng."""
+        if self.cfg["cc_pick"] != "auto":
+            return self.cc_close_project() and self.cc_open_recorded()
+        win, tiles = self.cc_tiles()
+        if not tiles:                   # đang ở trong project
+            if not self.cc_close_project():
+                return False
+            for _ in range(4):          # chờ màn hình chính hiện ra
+                win, tiles = self.cc_tiles()
+                if tiles:
+                    break
+                if self.cc_wait(1.5):
+                    return False
+        if tiles:
+            return self.cc_open_random(win, tiles)
+        if self.cfg["cc_projects"]:
+            self.log("CapCut: không đọc được danh sách project → dùng vị trí đã ghi")
+            return self.cc_open_recorded()
+        self.log("CapCut: không thấy project nào ở màn hình chính → bỏ qua lượt này")
+        return False
+
+    @staticmethod
+    def cc_tile_point(win, t):
+        """Điểm click trên ảnh bìa của ô project; None nếu ô nằm ngoài phần nhìn thấy."""
+        x, y = t["x"] + t["w"] // 2, t["y"] + int(t["h"] * 0.4)
+        sw, sh = pyautogui.size()
+        ok = (max(win[0], 0) < x < min(win[0] + win[2], sw)
+              and max(win[1], 0) + 60 < y < min(win[1] + win[3], sh) - 10)
+        return (x, y) if ok else None
+
+    def cc_reveal(self, win, tiles, idx):
+        """Cuộn tới khi ô idx nhìn thấy được. Trả về (win, tiles, điểm click hoặc None)."""
+        for _ in range(8):
+            if idx >= len(tiles):
+                break
+            point = self.cc_tile_point(win, tiles[idx])
+            if point:
+                return win, tiles, point
+            down = tiles[idx]["y"] > win[1] + win[3] // 2
+            pyautogui.moveTo(win[0] + win[2] // 2, win[1] + win[3] - 60, duration=0.4)
+            pyautogui.scroll(-5 if down else 5)
+            if self.cc_wait(0.8):
+                break
+            win, tiles = self.cc_tiles()
+        return win, tiles, None
+
+    def cc_open_random(self, win, tiles):
+        """Mở ngẫu nhiên 1 project có sẵn, ưu tiên cái chưa mở gần đây; cuộn tới nếu bị khuất."""
+        order = list(range(len(tiles)))
+        random.shuffle(order)
+        idx = point = None
+        for i in order:
+            if i < len(tiles) and tiles[i]["title"] in self.cc_opened:
+                continue
+            win, tiles, pt = self.cc_reveal(win, tiles, i)
+            if self.stop_event.is_set():
+                return False
+            if not tiles:
+                self.log("CapCut: mất màn hình chính khi đang cuộn → bỏ qua lượt này")
+                return False
+            # ô bị khuất chỉ biết tên sau khi cuộn tới -> kiểm tra lại
+            if pt and tiles[i]["title"] not in self.cc_opened:
+                idx, point = i, pt
+                break
+        if point is None:               # đã mở hết một vòng -> làm lại, chỉ tránh cái vừa mở
+            self.cc_opened = self.cc_opened[-1:]
+            seen = [i for i, t in enumerate(tiles) if self.cc_tile_point(win, t)]
+            seen = [i for i in seen if tiles[i]["title"] not in self.cc_opened] or seen
+            if not seen:
+                self.log("CapCut: không có project nào nhìn thấy được → bỏ qua lượt này")
+                return False
+            idx = random.choice(seen)
+            point = self.cc_tile_point(win, tiles[idx])
+        if not self.capcut_front():
+            self.log("CapCut không còn ở phía trước → bỏ qua")
+            return False
+        title = tiles[idx]["title"]
+        if title:
+            self.cc_opened.append(title)
+        self.cc_click(point, f"mở project “{title or idx + 1}”")
+        return not self.cc_wait(self.cfg["cc_load_wait"])
+
+    def cc_open_recorded(self):
+        """Mở project theo vị trí đã ghi tay."""
+        c = self.cfg
+        projects = c["cc_projects"]
         n = len(projects)
         if c["cc_order"] == "Ngẫu nhiên" and n > 1:
             idx = random.choice([i for i in range(n) if i != self.cc_index])
@@ -520,7 +674,7 @@ class Worker(threading.Thread):
         c = self.cfg
         time.sleep(1.0)
         # 1) Đóng project hiện tại, mở project khác (nếu đã ghi vị trí)
-        if c["cc_projects"] and c["cc_after"] != "Ứng dụng" and not self.cc_next_project():
+        if self.cc_has_projects() and c["cc_after"] != "Ứng dụng" and not self.cc_next_project():
             return
         # 2) Lùi lại đoạn trước (ngẫu nhiên) + Space phát một lúc rồi dừng, lặp lại
         for r in range(max(1, c["cc_repeats"])):
@@ -895,12 +1049,22 @@ class App(tk.Tk):
         text(f, "2. Xong lượt thì:")
         ttk.Combobox(f, textvariable=self.v_cc_after, state="readonly", width=36,
                      values=list(CC_AFTER.values())).pack(side="left", padx=4)
+        self.v_cc_pick = tk.StringVar(value="manual" if self.cfg["cc_pick"] == "manual" else "auto")
         f = row(cc)
-        text(f, "3. Các project để đổi:")
+        text(f, "3. Chọn project:")
+        ttk.Radiobutton(f, text="Ngẫu nhiên, có sẵn trong CapCut", value="auto",
+                        variable=self.v_cc_pick, command=self.cc_show_pick).pack(side="left", padx=4)
+        ttk.Radiobutton(f, text="Tự ghi vị trí", value="manual",
+                        variable=self.v_cc_pick, command=self.cc_show_pick).pack(side="left")
+        holder = ttk.Frame(cc)
+        holder.pack(fill="x")
+        ttk.Frame(holder, height=1).pack()      # giữ khung co lại khi ẩn phần ghi tay
+        self.cc_manual = man = ttk.Frame(holder)
+        f = row(man)
         ttk.Button(f, text="+ Thêm project",
-                   command=lambda: self.record_point("project")).pack(side="left", padx=4)
-        ttk.Button(f, text="Xoá hết", command=self.cc_clear).pack(side="left")
-        ttk.Label(cc, foreground="gray", wraplength=540,
+                   command=lambda: self.record_point("project")).pack(side="left")
+        ttk.Button(f, text="Xoá hết", command=self.cc_clear).pack(side="left", padx=4)
+        ttk.Label(man, foreground="gray", wraplength=540,
                   text="Mở màn hình danh sách project của CapCut, bấm “+ Thêm project” rồi đưa chuột "
                        "lên ô project và giữ yên 3 giây. Làm lại cho từng project (nên có từ 2)."
                   ).pack(anchor="w")
@@ -914,7 +1078,7 @@ class App(tk.Tk):
         f = row(adv)
         text(f, "Tên ứng dụng:")
         ttk.Entry(f, textvariable=self.v_cc_app, width=12).pack(side="left", padx=4)
-        text(f, "Thứ tự project:")
+        text(f, "Thứ tự (khi tự ghi):")
         ttk.Combobox(f, textvariable=self.v_cc_order, state="readonly", width=11,
                      values=["Tuần tự", "Ngẫu nhiên"]).pack(side="left", padx=4)
         f = row(adv)
@@ -934,7 +1098,7 @@ class App(tk.Tk):
         ttk.Button(f, text="Ghi nút về trang chủ",
                    command=lambda: self.record_point("home")).pack(side="left", padx=4)
         ttk.Label(adv, text="Để trống cả hai thì tự dùng Cmd+W.", foreground="gray").pack(anchor="w")
-        self.cc_update_info()
+        self.cc_show_pick()
 
         # Log
         ttk.Label(root, text="Nhật ký:").pack(anchor="w", padx=8)
@@ -949,10 +1113,21 @@ class App(tk.Tk):
             self.cc_adv.pack(fill="x")
             self.cc_adv_btn.config(text="▾ Nâng cao")
 
+    def cc_show_pick(self):
+        if self.v_cc_pick.get() == "manual":
+            self.cc_manual.pack(fill="x")
+        else:
+            self.cc_manual.pack_forget()
+        self.cc_update_info()
+
     def cc_update_info(self, extra=""):
         n = len(self.cc_projects)
-        msg = f"Đã ghi {n} project"
-        if n == 0:
+        auto = self.v_cc_pick.get() == "auto"
+        msg = ("App tự tìm các project ở màn hình chính CapCut, không cần ghi gì"
+               if auto else f"Đã ghi {n} project")
+        if auto:
+            pass
+        elif n == 0:
             msg += " → chưa đổi project được, sẽ chỉ sang app khác"
         elif n == 1:
             msg += " → cần thêm ít nhất 1 project nữa để đổi qua lại"
@@ -1160,6 +1335,7 @@ class App(tk.Tk):
                 "cc_back_secs": max(1.0, float(self.v_cc_backs.get())),
                 "cc_close_key": self.v_cc_close.get().strip(),
                 "cc_order": self.v_cc_order.get(),
+                "cc_pick": self.v_cc_pick.get(),
                 "cc_after": next((k for k, v in CC_AFTER.items() if v == self.v_cc_after.get()),
                                  "Luân phiên"),
             }
