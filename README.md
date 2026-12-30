@@ -10,7 +10,7 @@ App giao diện (Tkinter) tự động di chuyển chuột, cuộn trang, chuy�
 - Bấm Bắt đầu là mở ngay 1 app được phép; tự quay lại app nếu lỡ rơi về desktop/Finder
 - Chuyển cửa sổ/tab cả 2 chiều; app chỉ có 1 cửa sổ/tab thì giữ nguyên, không về desktop
 - Bỏ qua tab/cửa sổ theo từ khoá tiêu đề
-- Quy tắc riêng cho CapCut: mở project đã ghi vị trí, Space phát/dừng, quay lại đoạn trước/chạy ngược, đóng project và mở project khác (tuần tự/ngẫu nhiên)
+- Quy tắc riêng cho CapCut: mở project đã ghi vị trí, Space phát/dừng, quay lại đoạn trước/chạy ngược, xong mỗi lượt thì luân phiên đổi project ↔ sang app khác đang mở (hoặc chỉ một trong hai)
 - Cuộn cửa sổ cài đặt bằng touchpad hoặc con lăn chuột
 - Tự cập nhật từ GitHub
 

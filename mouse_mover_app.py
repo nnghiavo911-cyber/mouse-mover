@@ -37,7 +37,7 @@ except ImportError:
 pyautogui.FAILSAFE = False
 pyautogui.PAUSE = 0.05
 
-VERSION = "1.4.1"
+VERSION = "1.5.0"
 APP_DIR = Path(__file__).resolve().parent
 CONFIG = Path.home() / ".mouse_mover.json"
 DEFAULTS = {
@@ -55,7 +55,7 @@ DEFAULTS = {
     "cc_play_min": 8, "cc_play_max": 25, "cc_repeats": 3, "cc_load_wait": 6,
     "cc_home": None, "cc_projects": [],
     "cc_back_chance": 40, "cc_back_secs": 4,
-    "cc_close_key": "", "cc_order": "Tuần tự",
+    "cc_close_key": "", "cc_order": "Tuần tự", "cc_after": "Luân phiên",
     "blocked_apps": [],      # app được tick = KHÔNG bao giờ chuyển qua
 }
 
@@ -66,6 +66,23 @@ NEVER_APPS = {"Finder", "Python", "python3", "Python3"}
 CC_KEY_PREV_CLIP = "up"      # nhảy về điểm cắt / đoạn trước
 CC_KEY_STEP_BACK = "left"    # lùi 1 khung hình
 CC_KEY_HOME = "home"         # về đầu timeline
+CC_KEY_CLOSE = "cmd+w"       # đóng project (dùng khi chưa đặt phím đóng lẫn nút về)
+
+# Làm gì sau mỗi lượt trong CapCut: giá trị lưu -> chữ hiện trên giao diện
+CC_AFTER = {
+    "Luân phiên": "Luân phiên: đổi project ↔ sang app khác",
+    "Project": "Chỉ đổi project",
+    "Ứng dụng": "Chỉ sang app khác đang mở",
+}
+
+# Tên phím người dùng hay gõ -> tên pyautogui hiểu
+KEY_ALIASES = {"cmd": "command", "⌘": "command", "control": "ctrl", "opt": "option", "⌥": "option"}
+
+
+def parse_keys(text):
+    """'cmd+w' -> ['command', 'w']"""
+    keys = [k.strip().lower() for k in text.split("+") if k.strip()]
+    return [KEY_ALIASES.get(k, k) for k in keys]
 
 
 # ---------------- macOS helpers ----------------
@@ -173,6 +190,8 @@ class Worker(threading.Thread):
         self.stop_event = threading.Event()
         self.rr_index = 0
         self.cc_index = -1
+        self.cc_last = "app"        # việc vừa làm sau lượt CapCut trước: "project" / "app"
+        self.cc_away = False        # đang tạm rời CapCut sang app khác
         self.last_good = None
         self.own = own_app_name()
 
@@ -333,7 +352,7 @@ class Worker(threading.Thread):
             self.last_good = target
             self.log(f"Chuyển sang ứng dụng: {target}")
             if self.is_capcut(target):
-                self.capcut_session()
+                self.capcut_turn()
                 return
             self.avoid_blocked(("command", "`"), "cửa sổ")
             self.guard()
@@ -350,6 +369,71 @@ class Worker(threading.Thread):
             return self.is_capcut(frontmost_app())
         except Exception:
             return False
+
+    def can_switch_app(self):
+        """Người dùng có cho đổi app không (chế độ ngẫu nhiên mà chưa tick gì thì mặc định có)."""
+        c = self.cfg
+        if c["switch_app"]:
+            return True
+        return c["run_mode"] == "Ngẫu nhiên" and not (
+            c["switch_tab"] or c["switch_window"] or c["scroll"])
+
+    def finish_capcut(self):
+        """Xong một lượt CapCut: ở lại để đổi project (chu kỳ sau) hoặc sang app khác."""
+        if self.stop_event.is_set() or not self.capcut_front():
+            return
+        others = [a for a in self.candidates() if not self.is_capcut(a)]
+        has_projects = bool(self.cfg["cc_projects"])
+        mode = self.cfg["cc_after"]
+        if mode == "Project":
+            action = "project"
+        elif mode == "Ứng dụng":
+            action = "app"
+        else:
+            action = "project" if self.cc_last == "app" else "app"
+        # Việc được chọn không làm được thì làm việc còn lại
+        if action == "project" and not has_projects and others:
+            self.log("CapCut: chưa ghi vị trí project → sang app khác")
+            action = "app"
+        elif action == "app" and not others:
+            self.log("CapCut: không có app khác đang mở → đổi project")
+            action = "project"
+        self.cc_last = action
+        if action == "project":
+            self.log("CapCut: xong lượt → lượt sau đổi project" if has_projects else
+                     "CapCut: chưa ghi project và không có app khác → ở lại project này")
+            return
+        target = random.choice(others)
+        try:
+            activate_app(target)
+            self.last_good = target
+            self.cc_away = True
+            self.log(f"CapCut: xong lượt → sang {target}")
+            self.avoid_blocked(("command", "`"), "cửa sổ")
+            self.guard()
+        except Exception as e:
+            self.log(f"Không chuyển được sang {target}: {e}")
+
+    def capcut_turn(self):
+        """Một lượt CapCut trọn vẹn, thay cho cuộn/đổi tab thường."""
+        self.cc_away = False
+        self.capcut_session()
+        self.finish_capcut()
+
+    def back_to_capcut(self):
+        """Khi không bật 'Chuyển ứng dụng' thì tự quay lại CapCut sau 1 chu kỳ ở app khác."""
+        if not self.cc_away or self.can_switch_app():
+            return
+        self.cc_away = False
+        for name in self.candidates():
+            if self.is_capcut(name):
+                try:
+                    activate_app(name)
+                    self.last_good = name
+                    self.log(f"Quay lại {name}")
+                except Exception as e:
+                    self.log(f"Không quay lại được {name}: {e}")
+                return
 
     def cc_wait(self, seconds):
         """Chờ nhưng vẫn dừng ngay nếu bấm Dừng; trả về True nếu bị dừng."""
@@ -369,12 +453,24 @@ class Worker(threading.Thread):
         """Đóng project hiện tại rồi mở project khác. Trả về False nếu phải dừng."""
         c = self.cfg
         projects = c["cc_projects"]
-        keys = [k.strip().lower() for k in c["cc_close_key"].split("+") if k.strip()]
+        close_key = c["cc_close_key"].strip()
+        if not close_key and not c["cc_home"]:
+            close_key = CC_KEY_CLOSE    # không có cách thoát nào được đặt -> dùng phím mặc định
+        keys = parse_keys(close_key)
         if keys:
+            if not self.capcut_front():
+                self.log("CapCut không còn ở phía trước → bỏ qua")
+                return False
             pyautogui.hotkey(*keys)
-            self.log(f"CapCut: đóng project ({c['cc_close_key']})")
+            self.log(f"CapCut: đóng project ({close_key})")
             if self.cc_wait(2):
                 return False
+            if not self.capcut_front() or front_window_count() == 0:
+                # đã đóng luôn cửa sổ cuối (vd đang ở sẵn màn hình project) -> mở lại
+                self.log("CapCut: mở lại màn hình project")
+                subprocess.run(["open", "-a", c["cc_app"].strip()], capture_output=True)
+                if self.cc_wait(3):
+                    return False
         if c["cc_home"]:
             self.cc_click(c["cc_home"], "về màn hình project")
             if self.cc_wait(3):
@@ -424,7 +520,7 @@ class Worker(threading.Thread):
         c = self.cfg
         time.sleep(1.0)
         # 1) Đóng project hiện tại, mở project khác (nếu đã ghi vị trí)
-        if c["cc_projects"] and not self.cc_next_project():
+        if c["cc_projects"] and c["cc_after"] != "Ứng dụng" and not self.cc_next_project():
             return
         # 2) Lùi lại đoạn trước (ngẫu nhiên) + Space phát một lúc rồi dừng, lặp lại
         for r in range(max(1, c["cc_repeats"])):
@@ -507,6 +603,10 @@ class Worker(threading.Thread):
         if "app" in picked:
             self.switch_app()
             time.sleep(random.uniform(0.5, 1.2))
+            if self.capcut_front():     # ở lại CapCut: không đổi tab/cuộn trong project
+                if c["move_mouse"]:
+                    self.move_mouse()
+                return
         if "window" in picked:
             self.switch_window()
             time.sleep(random.uniform(0.3, 0.8))
@@ -535,6 +635,16 @@ class Worker(threading.Thread):
                     break
                 count += 1
                 self.guard()
+                if count > 1:
+                    self.back_to_capcut()
+                if self.capcut_front():
+                    self.capcut_turn()
+                    if c["move_mouse"] and not self.stop_event.is_set():
+                        self.move_mouse()
+                    wait = max(1.0, c["interval"] + random.uniform(-c["jitter"], c["jitter"]))
+                    if self.stop_event.wait(wait):
+                        break
+                    continue
                 if c["run_mode"] == "Ngẫu nhiên":
                     self.random_step()
                     wait = max(1.0, c["interval"] + random.uniform(-c["jitter"], c["jitter"]))
@@ -544,15 +654,16 @@ class Worker(threading.Thread):
                 if c["switch_app"] and count % c["app_every"] == 0:
                     self.switch_app()
                     time.sleep(0.6)
-                if c["switch_window"] and count % c["window_every"] == 0:
+                in_cc = self.capcut_front()     # ở lại CapCut: không đổi tab/cuộn trong project
+                if c["switch_window"] and not in_cc and count % c["window_every"] == 0:
                     self.switch_window()
                     time.sleep(0.4)
-                if c["switch_tab"] and count % c["tab_every"] == 0:
+                if c["switch_tab"] and not in_cc and count % c["tab_every"] == 0:
                     self.switch_tab()
                     time.sleep(0.4)
                 if c["move_mouse"]:
                     self.move_mouse()
-                if c["scroll"] and count % c["scroll_every"] == 0:
+                if c["scroll"] and not in_cc and count % c["scroll_every"] == 0:
                     time.sleep(0.3)
                     self.do_scroll()
                 wait = max(1.0, c["interval"] + random.uniform(-c["jitter"], c["jitter"]))
@@ -753,49 +864,76 @@ class App(tk.Tk):
         self.v_cc_load = tk.DoubleVar(value=self.cfg["cc_load_wait"])
         self.cc_home = self.cfg["cc_home"]
         self.cc_projects = list(self.cfg["cc_projects"])
-        r0 = ttk.Frame(cc); r0.pack(fill="x")
-        ttk.Checkbutton(r0, text="Bật: khi chuyển sang app có tên", variable=self.v_cc_on).pack(side="left")
-        ttk.Entry(r0, textvariable=self.v_cc_app, width=12).pack(side="left", padx=4)
-        r1 = ttk.Frame(cc); r1.pack(fill="x", pady=2)
-        ttk.Label(r1, text="Space phát từ").pack(side="left")
-        ttk.Spinbox(r1, textvariable=self.v_cc_min, from_=1, to=3600, width=5).pack(side="left", padx=3)
-        ttk.Label(r1, text="đến").pack(side="left")
-        ttk.Spinbox(r1, textvariable=self.v_cc_max, from_=1, to=3600, width=5).pack(side="left", padx=3)
-        ttk.Label(r1, text="giây, lặp").pack(side="left")
-        ttk.Spinbox(r1, textvariable=self.v_cc_rep, from_=1, to=100, width=4).pack(side="left", padx=3)
-        ttk.Label(r1, text="lần rồi đổi project").pack(side="left")
         self.v_cc_back = tk.DoubleVar(value=self.cfg["cc_back_chance"])
         self.v_cc_backs = tk.DoubleVar(value=self.cfg["cc_back_secs"])
         self.v_cc_close = tk.StringVar(value=self.cfg["cc_close_key"])
         self.v_cc_order = tk.StringVar(value=self.cfg["cc_order"])
-        rb = ttk.Frame(cc); rb.pack(fill="x", pady=2)
-        ttk.Label(rb, text="Quay lại đoạn trước / chạy ngược: xác suất").pack(side="left")
-        ttk.Spinbox(rb, textvariable=self.v_cc_back, from_=0, to=100, width=4).pack(side="left", padx=3)
-        ttk.Label(rb, text="% mỗi lượt, lùi ~").pack(side="left")
-        ttk.Spinbox(rb, textvariable=self.v_cc_backs, from_=1, to=60, width=4).pack(side="left", padx=3)
-        ttk.Label(rb, text="giây").pack(side="left")
-        rc = ttk.Frame(cc); rc.pack(fill="x", pady=2)
-        ttk.Label(rc, text="Phím đóng project (vd cmd+w, để trống nếu chỉ dùng nút về):").pack(side="left")
-        ttk.Entry(rc, textvariable=self.v_cc_close, width=10).pack(side="left", padx=4)
-        rd = ttk.Frame(cc); rd.pack(fill="x", pady=2)
-        ttk.Label(rd, text="Chọn project tiếp theo:").pack(side="left")
-        ttk.Combobox(rd, textvariable=self.v_cc_order, state="readonly", width=11,
-                     values=["Tuần tự", "Ngẫu nhiên"]).pack(side="left", padx=4)
-        r2 = ttk.Frame(cc); r2.pack(fill="x", pady=2)
-        ttk.Label(r2, text="Chờ project mở (giây):").pack(side="left")
-        ttk.Spinbox(r2, textvariable=self.v_cc_load, from_=1, to=120, width=5).pack(side="left", padx=3)
-        r3 = ttk.Frame(cc); r3.pack(fill="x", pady=(6, 2))
-        ttk.Button(r3, text="Ghi nút về màn hình project",
-                   command=lambda: self.record_point("home")).pack(side="left")
-        ttk.Button(r3, text="+ Ghi vị trí 1 project",
+        self.v_cc_after = tk.StringVar(
+            value=CC_AFTER.get(self.cfg["cc_after"], CC_AFTER["Luân phiên"]))
+
+        def row(parent):
+            f = ttk.Frame(parent)
+            f.pack(fill="x", pady=2)
+            return f
+
+        def text(parent, t):
+            ttk.Label(parent, text=t).pack(side="left")
+
+        def spin(parent, var, lo, hi):
+            ttk.Spinbox(parent, textvariable=var, from_=lo, to=hi, width=5).pack(side="left", padx=3)
+
+        ttk.Checkbutton(cc, text="Bật quy tắc này", variable=self.v_cc_on).pack(anchor="w")
+        f = row(cc)
+        text(f, "1. Mỗi lượt: phát video")
+        spin(f, self.v_cc_min, 1, 3600)
+        text(f, "đến")
+        spin(f, self.v_cc_max, 1, 3600)
+        text(f, "giây, lặp")
+        spin(f, self.v_cc_rep, 1, 100)
+        text(f, "lần")
+        f = row(cc)
+        text(f, "2. Xong lượt thì:")
+        ttk.Combobox(f, textvariable=self.v_cc_after, state="readonly", width=36,
+                     values=list(CC_AFTER.values())).pack(side="left", padx=4)
+        f = row(cc)
+        text(f, "3. Các project để đổi:")
+        ttk.Button(f, text="+ Thêm project",
                    command=lambda: self.record_point("project")).pack(side="left", padx=4)
-        ttk.Button(r3, text="Xoá hết", command=self.cc_clear).pack(side="left")
-        self.cc_info = ttk.Label(cc, foreground="gray", wraplength=540)
-        self.cc_info.pack(anchor="w")
+        ttk.Button(f, text="Xoá hết", command=self.cc_clear).pack(side="left")
         ttk.Label(cc, foreground="gray", wraplength=540,
-                  text="Cách ghi: bấm nút → trong 3 giây đưa chuột tới nút/ô project trong CapCut "
-                       "và giữ yên. Không ghi project nào thì chỉ bấm Space trong project đang mở."
+                  text="Mở màn hình danh sách project của CapCut, bấm “+ Thêm project” rồi đưa chuột "
+                       "lên ô project và giữ yên 3 giây. Làm lại cho từng project (nên có từ 2)."
                   ).pack(anchor="w")
+        self.cc_info = ttk.Label(cc, wraplength=540)
+        self.cc_info.pack(anchor="w", pady=2)
+
+        # Phần ít dùng: ẩn sẵn, bấm mới hiện
+        self.cc_adv_btn = ttk.Button(cc, text="▸ Nâng cao", command=self.cc_toggle_adv)
+        self.cc_adv_btn.pack(anchor="w", pady=(4, 0))
+        self.cc_adv = adv = ttk.Frame(cc)
+        f = row(adv)
+        text(f, "Tên ứng dụng:")
+        ttk.Entry(f, textvariable=self.v_cc_app, width=12).pack(side="left", padx=4)
+        text(f, "Thứ tự project:")
+        ttk.Combobox(f, textvariable=self.v_cc_order, state="readonly", width=11,
+                     values=["Tuần tự", "Ngẫu nhiên"]).pack(side="left", padx=4)
+        f = row(adv)
+        text(f, "Chờ project mở:")
+        spin(f, self.v_cc_load, 1, 120)
+        text(f, "giây")
+        f = row(adv)
+        text(f, "Tua ngược trước khi phát:")
+        spin(f, self.v_cc_back, 0, 100)
+        text(f, "% số lần, khoảng")
+        spin(f, self.v_cc_backs, 1, 60)
+        text(f, "giây")
+        f = row(adv)
+        text(f, "Cách đóng project: phím")
+        ttk.Entry(f, textvariable=self.v_cc_close, width=10).pack(side="left", padx=4)
+        text(f, "hoặc")
+        ttk.Button(f, text="Ghi nút về trang chủ",
+                   command=lambda: self.record_point("home")).pack(side="left", padx=4)
+        ttk.Label(adv, text="Để trống cả hai thì tự dùng Cmd+W.", foreground="gray").pack(anchor="w")
         self.cc_update_info()
 
         # Log
@@ -803,10 +941,24 @@ class App(tk.Tk):
         self.logbox = tk.Text(root, height=8, state="disabled", font=("Menlo", 11))
         self.logbox.pack(fill="both", expand=False, **pad)
 
+    def cc_toggle_adv(self):
+        if self.cc_adv.winfo_manager():
+            self.cc_adv.pack_forget()
+            self.cc_adv_btn.config(text="▸ Nâng cao")
+        else:
+            self.cc_adv.pack(fill="x")
+            self.cc_adv_btn.config(text="▾ Nâng cao")
+
     def cc_update_info(self, extra=""):
-        home = f"({self.cc_home[0]},{self.cc_home[1]})" if self.cc_home else "chưa ghi"
-        self.cc_info.config(text=f"Nút về màn hình project: {home} | "
-                                 f"Số project đã ghi: {len(self.cc_projects)} {extra}")
+        n = len(self.cc_projects)
+        msg = f"Đã ghi {n} project"
+        if n == 0:
+            msg += " → chưa đổi project được, sẽ chỉ sang app khác"
+        elif n == 1:
+            msg += " → cần thêm ít nhất 1 project nữa để đổi qua lại"
+        if self.cc_home:
+            msg += f" | Nút về trang chủ: ({self.cc_home[0]},{self.cc_home[1]})"
+        self.cc_info.config(text=f"{msg} {extra}")
 
     def record_point(self, kind, left=3):
         if left > 0:
@@ -1008,6 +1160,8 @@ class App(tk.Tk):
                 "cc_back_secs": max(1.0, float(self.v_cc_backs.get())),
                 "cc_close_key": self.v_cc_close.get().strip(),
                 "cc_order": self.v_cc_order.get(),
+                "cc_after": next((k for k, v in CC_AFTER.items() if v == self.v_cc_after.get()),
+                                 "Luân phiên"),
             }
         except (tk.TclError, ValueError):
             messagebox.showerror("Lỗi", "Giá trị nhập không hợp lệ.")
